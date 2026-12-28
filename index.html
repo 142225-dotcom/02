@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>포니봇 사람 따라가기</title>
+<style>
+:root{color-scheme:light;--bg:#eef3f6;--ink:#17232b;--key:#fff;--edge:#9fb2bd}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#17232b;--ink:#eef3f6;--key:#24343f;--edge:#526874}}
+body{margin:0;padding:12px;background:var(--bg);color:var(--ink);font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;gap:10px}
+.view{position:relative;width:fit-content;max-width:100%}
+video{display:block;max-width:100%;max-height:55vh}
+canvas{position:absolute;inset:0;width:100%;height:100%}
+button{font:inherit;padding:12px 20px;border-radius:10px;border:2px solid var(--edge);background:var(--key);color:var(--ink)}
+.row{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+label{display:flex;gap:8px;align-items:center}
+p{margin:0;text-align:center}
+</style>
+</head>
+<body>
+<div class="view"><video id="video" playsinline muted></video><canvas id="canvas"></canvas></div>
+<p id="status">카메라를 켜고 로봇을 연결하세요.</p>
+<div class="row">
+  <button id="cam">카메라 켜기</button>
+  <button id="ble">로봇 연결</button>
+  <button id="run">따라가기 시작</button>
+</div>
+<label>전진 속도 <input id="fwd" type="range" min="60" max="180" value="90"></label>
+<label>회전 속도 <input id="turn" type="range" min="40" max="150" value="70"></label>
+<label>멈추는 거리 <input id="near" type="range" min="40" max="95" value="75"> 오른쪽일수록 가까이</label>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+const SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("canvas"), ctx = canvas.getContext("2d");
+const say = t => $("status").textContent = t;
+let tx = null, model = null, running = false, busy = false, command = "x0", seenAt = 0;
+
+$("cam").onclick = async () => {
+  $("cam").disabled = true;
+  try {
+    say("카메라와 AI를 준비하는 중이에요.");
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: 640 }, audio: false });
+    await video.play();
+    model = await cocoSsd.load({ base: "lite_mobilenet_v2" });
+    say("준비됐어요.");
+    detect();
+  } catch (err) {
+    $("cam").disabled = false;
+    say("카메라를 켜지 못했어요: " + err.message);
+  }
+};
+
+$("ble").onclick = async () => {
+  if (!navigator.bluetooth) return say("블루투스를 지원하지 않는 브라우저예요. 안드로이드는 Chrome, 아이폰은 Bluefy로 열어 주세요.");
+  try {
+    const device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: "BBC micro:bit" }], optionalServices: [SERVICE] });
+    device.addEventListener("gattserverdisconnected", () => { tx = null; halt(); say("연결이 끊겼어요. 다시 연결해 주세요."); });
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE);
+    const chars = await service.getCharacteristics();
+    tx = chars.find(c => c.properties.write || c.properties.writeWithoutResponse);
+    say("로봇이 연결됐어요.");
+  } catch (err) {
+    say("연결하지 못했어요: " + err.message);
+  }
+};
+
+function halt() { running = false; command = "x0"; $("run").textContent = "따라가기 시작"; send(); }
+
+$("run").onclick = async () => {
+  if (running) return halt();
+  if (!model || !tx) return say("카메라를 켜고 로봇을 연결한 뒤 시작하세요.");
+  running = true;
+  $("run").textContent = "정지";
+  try { await navigator.wakeLock.request("screen"); } catch (e) {}
+};
+
+async function detect() {
+  try {
+    const found = await model.detect(video);
+    const w = video.videoWidth, h = video.videoHeight;
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    ctx.clearRect(0, 0, w, h);
+    const person = found.filter(p => p.class === "person" && p.score > 0.55)
+      .sort((a, b) => b.bbox[2] * b.bbox[3] - a.bbox[2] * a.bbox[3])[0];
+    command = "x0";
+    if (person) {
+      const [x, y, bw, bh] = person.bbox;
+      ctx.strokeStyle = "#20d070";
+      ctx.lineWidth = 4;
+      ctx.strokeRect(x, y, bw, bh);
+      const offset = (x + bw / 2) / w - 0.5;
+      if (offset < -0.18) command = "a" + $("turn").value;
+      else if (offset > 0.18) command = "d" + $("turn").value;
+      else if (bh / h < $("near").value / 100) command = "w" + $("fwd").value;
+    }
+    seenAt = Date.now();
+  } catch (err) {
+    command = "x0";
+    say("인식 오류: " + err.message);
+  }
+  setTimeout(detect, 30);
+}
+
+async function send() {
+  if (!tx || busy) return;
+  busy = true;
+  const fresh = running && Date.now() - seenAt < 600;
+  try {
+    await tx.writeValue(new TextEncoder().encode((fresh ? command : "x0") + "\n"));
+  } catch (err) {
+    say("명령을 보내지 못했어요: " + err.message);
+  }
+  busy = false;
+}
+setInterval(send, 100);
+document.addEventListener("visibilitychange", () => { if (document.hidden) halt(); });
+</script>
+</body>
+</html>
