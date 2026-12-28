@@ -51,11 +51,22 @@ $("connect").onclick = async () => {
   }
 };
 
+let speed = 0;
 function command() {
-  const power = Math.min(1, Math.hypot(x, y));
-  if (power < 0.25 || innerHeight > innerWidth) return "x0";
-  const key = Math.abs(y) >= Math.abs(x) ? (y < 0 ? "w" : "s") : (x < 0 ? "a" : "d");
-  return key + (boosting ? 255 : Math.round(60 + 80 * power));
+  const push = Math.min(1, Math.hypot(x, y));
+  if (push < 0.15 || innerHeight > innerWidth) { speed = 0; return "0,0"; }
+  const dir = y > 0.3 ? -1 : 1;                       // 아래로 당기면 후진
+  const angle = Math.atan2(x, Math.abs(y)) / (Math.PI / 2); // -1(왼쪽) ~ 1(오른쪽)
+  const target = dir * push * (boosting ? 255 : 170);
+  if (speed * target < 0) speed = 0;                  // 전후진 전환은 0부터
+  speed = Math.abs(target) > Math.abs(speed)
+    ? speed + Math.sign(target) * Math.min(35, Math.abs(target - speed)) // 서서히 가속
+    : target;
+  const inner = speed * (1 - Math.abs(angle));
+  const left = angle < 0 ? inner : speed;
+  const right = angle > 0 ? inner : speed;
+  const motor = v => Math.abs(v) < 8 ? 0 : Math.round(Math.sign(v) * (50 + Math.abs(v) * 205 / 255));
+  return motor(left) + "," + motor(right);
 }
 
 async function send() {
